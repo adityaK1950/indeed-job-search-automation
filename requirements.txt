@@ -1,27 +1,25 @@
-# =============================================================================
-# Job Search Automation — Python dependencies
-# =============================================================================
-# Note: python-jobspy has been intentionally removed.
-# Indeed's Terms of Service prohibit automated scraping without written
-# permission.  This project uses only authorised providers (manual import,
-# email alert exports, browser assistant, and future API integrations).
-# =============================================================================
+# ============================================================
+# Indeed Job Search Automation — Python dependencies
+# ============================================================
 
 # Core runtime
-python-dotenv>=1.0.0        # .env loader
-Jinja2>=3.1.0               # HTML report templating
-pandas>=2.0.0               # used by ExtractionService for DataFrame-based adapters
+python-dotenv>=1.0.0
+Jinja2>=3.1.0
+pandas>=2.0.0
+playwright>=1.40.0
 
-# Browser assistant
-playwright>=1.40.0          # Chromium browser launcher
-# After installing: python -m playwright install chromium
-
-# Optional — clipboard support for copy-title feature in browser_assistant.py
-# pyperclip>=1.8.0
+# Web API (dashboard backend)
+fastapi>=0.110.0
+uvicorn[standard]>=0.27.0
+pydantic>=2.0.0
 
 # Testing
 pytest>=7.4.0
 pytest-cov>=4.1.0
 
-# Optional / quality
-ruff>=0.1.0                 # fast linter (dev-only, not needed at runtime)
+# Optional
+# pyperclip>=1.8.0    — clipboard support in browser_assistant.py
+# ruff>=0.1.0         — linter (dev only)
+
+# Install Chromium after pip install:
+#   python -m playwright install chromium
