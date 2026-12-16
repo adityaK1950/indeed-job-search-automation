@@ -1,72 +1,47 @@
 # Development Roadmap
 
-## Current state (v2.0 — compliant provider architecture)
+This roadmap reflects the current local-first application. It avoids promising
+an API integration or public deployment that does not exist yet.
 
-| Feature | Status |
-|---|---|
-| Provider interface (BaseJobProvider, ProviderResult, ProviderStatus) | ✅ |
-| Indeed provider stub — refuses unauthorized access, requires API key | ✅ |
-| Manual import — CSV with field alias mapping | ✅ |
-| Manual import — JSON (array or {"jobs": [...]}) | ✅ |
-| Email alert import — JSON export | ✅ |
-| Email alert import — plain-text key:value blocks | ✅ |
-| Provider status panel in HTML report | ✅ |
-| Source filter dropdown in HTML report | ✅ |
-| Cross-provider deduplication | ✅ |
-| Three-pass deduplication (ID + URL + fingerprint) | ✅ |
-| Configurable filters (experience, job type, work mode, date, location) | ✅ |
-| Timestamped filenames (YYYY-MM-DD_HH-MM-SS, no overwrites) | ✅ |
-| Self-contained HTML report (no CDN) | ✅ |
-| Card view + table view toggle | ✅ |
-| Per-job application status dropdown | ✅ |
-| Job description preview with expand/collapse | ✅ |
-| Pagination (25 per page) | ✅ |
-| Rotating file logger | ✅ |
-| CLI flags (--dry-run, --titles, --config, --output) | ✅ |
-| 146 unit tests (146/146 passing, 83% coverage) | ✅ |
-| Full documentation suite | ✅ |
-| python-jobspy removed | ✅ |
-| Compliance notice in report (no jobspy mention) | ✅ |
+## Implemented
+
+- FastAPI backend and React/TypeScript dashboard.
+- SQLite persistence for settings, search configurations, sessions, jobs, and
+  application status.
+- Search title selection, saved configurations, filters, and search history.
+- Browser detection and safe local Brave CDP attachment without launching a
+  fallback browser.
+- Explicit authorization gates for the optional dashboard Indeed browser
+  workflow, with human-controlled pause/resume for verification.
+- CSV/JSON, exported email-alert, and manual paste import flows.
+- Filtering, deduplication, and self-contained HTML reports.
+- Python test suite and Windows GitHub Actions checks for backend and frontend.
 
 ## Known limitations
 
-- **Indeed not functional** — requires written authorisation from Indeed and a completed `_authorised_search()` implementation.
-- **Manual import is static** — data reflects the CSV/JSON snapshot at import time; no live searching.
-- **Application status session-scoped** — the per-job status dropdown resets on page reload (not persisted).
-- **No salary normalisation** — freeform salary strings are stored as-is; parsed `salary_min`/`salary_max` require the data source to provide structured values.
-- **Email provider requires manual export** — no automated mailbox connection.
+- The dashboard API has no authentication and is intended for local,
+  single-user use. Network or multi-user deployment is not supported.
+- The application cannot verify that a user has written permission to automate
+  a third-party service. The authorization control is an attestation, not a
+  permission check.
+- The Indeed API provider is a guarded stub. An approved API integration is
+  not implemented.
+- Dashboard browser collection can be blocked, unavailable, or require manual
+  verification; the app does not bypass access controls or guarantee results.
+- Dashboard file-import workflows are not yet available; use the existing
+  CLI/browser-assistant import paths.
+- There is no `LICENSE` file yet; select one before inviting others to reuse or
+  distribute the project.
 
-## Phase 2 — Authorised Indeed integration
+## Possible next steps
 
-Requirements before this phase can start:
-1. Obtain written permission from Indeed (Publisher Programme or formal partnership).
-2. Receive API credentials.
-3. Implement `IndeedProvider._authorised_search()` using only approved endpoints.
-4. Honour rate limits specified in the agreement.
-5. Add integration tests that mock the authorised API.
-
-## Phase 3 — Additional authorised sources
-
-- **Naukri.com** — Naukri has an official recruiter API; evaluate availability for job-seeker use.
-- **LinkedIn Jobs API** — requires LinkedIn Partner Programme approval.
-- **Company career pages** — scraping is permitted by some employers on their own sites; build an ATS-page adapter for employers who explicitly allow it.
-
-## Phase 4 — Persistence and history
-
-- Save records to a local SQLite database.
-- Persist application status across runs.
-- "New since last run" mode.
-- CSV / Excel export.
-
-## Phase 5 — Notifications
-
-- Email digest of new jobs.
-- Telegram / Slack integration.
-- Relevance scoring by keyword match.
-
-## Phase 6 — UI improvements
-
-- Persist application status in `localStorage`.
-- Multi-select filter dropdowns.
-- Dark mode.
-- Relevance score column.
+1. Decide and document the project's license.
+2. Add dashboard import flows that reuse the existing import providers.
+3. Extend the provider architecture to additional job boards and authorized
+   APIs. Normalize results into the shared job model and deduplicate across
+   sources to broaden coverage; listing volume will depend on each source.
+4. Implement an Indeed integration only if an approved API and written
+   authorization are obtained; test it against documented API terms.
+5. If network deployment is ever required, first design authentication,
+   authorization, data isolation, secret management, and operational
+   monitoring. Do not deploy the current unauthenticated API publicly.

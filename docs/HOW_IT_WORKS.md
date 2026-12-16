@@ -1,140 +1,85 @@
 # How It Works
 
-## Two entry points, one pipeline
+The project has three user-facing workflows that share job models and
+downstream processing where appropriate: the local dashboard, the batch
+import/report pipeline, and the manual browser assistant.
 
-```
-                    ┌─────────────────────┐
-                    │  browser_assistant  │  ← interactive use
-                    └────────┬────────────┘
-                             │  collects NormalisedJobRecord list
-                             ▼
-┌─────────────────────────────────────────────────┐
-│               Shared pipeline                   │
-│                                                 │
-│  FilterService  →  DeduplicationService         │
-│       →  ReportGenerator  →  HTML report        │
-└─────────────────────────────────────────────────┘
-                             ▲
-                    ┌────────┴────────────┐
-                    │      main.py        │  ← batch use
-                    └─────────────────────┘
-```
+## Dashboard
 
-Both entry points feed the same downstream pipeline. The only difference is how records get in.
-
----
-
-## Browser Assistant workflow (`browser_assistant.py`)
-
-```
-browser_assistant.py
-  │
-  ├─ 1. Load config from .env
-  ├─ 2. Launch Chromium → open https://in.indeed.com/
-  │       (browser stays open — user has full control)
-  │
-  ├─ 3. Print title menu (all 25 titles, grouped)
-  │
-  ├─ 4. Main loop — user chooses:
-  │
-  │   [T] Copy a title → clipboard (via pyperclip, optional)
-  │       User pastes into Indeed's search box manually
-  │
-  │   [P] Paste job details:
-  │       User copies text from an Indeed job page → pastes here
-  │       PasteImportProvider.parse() extracts fields →
-  │           NormalisedJobRecord appended to session list
-  │
-  │   [F] Import a file:
-  │       ManualImportProvider loads CSV or JSON →
-  │           records appended to session list
-  │
-  │   [S] Show collected jobs (summary table)
-  │
-  │   [B] Bring browser window to front
-  │
-  │   [G / Q] Generate report:
-  │       FilterService → DeduplicationService →
-  │           ReportGenerator → Indeed_Job_Search_YYYY-MM-DD_HH-MM-SS.html
-  │
-  └─ Exit
+```text
+Browser UI
+   │
+   ▼
+FastAPI on 127.0.0.1 ───► SQLite database
+   │                           ▲
+   ├── Search configuration    │
+   ├── Search lifecycle        │
+   └── Optional gated browser provider
+                               │
+                    Normalize → Filter → Deduplicate
+                               │
+                               └──► Search history and HTML report
 ```
 
-### What the browser assistant does NOT do
+The dashboard persists preferences, search sessions, jobs, and application
+statuses in local SQLite. The search worker is single-user and local. The API
+does not provide authentication and must not be exposed to a network.
 
-- Does not read, scrape or interact with Indeed's pages programmatically.
-- Does not intercept network traffic.
-- Does not store passwords, session cookies or tokens.
-- Does not submit any form or click any button on Indeed.
-- Does not bypass login, CAPTCHA or any access control.
+### Optional Indeed browser workflow
 
-The browser is opened with `playwright.chromium.launch(headless=False)`. After that, all Indeed interaction is 100% manual.
+The dashboard's Playwright provider is disabled by default. It will not start
+unless both the browser-search setting and the user's written-authorization
+confirmation are enabled. That confirmation records the user's attestation;
+the application cannot check Indeed's permissions or terms for them.
 
----
+When verification is detected, the worker pauses for the user. It resumes only
+after the user explicitly requests continuation and the provider confirms the
+challenge is no longer present. The project does not bypass CAPTCHA or other
+access controls.
 
-## Batch pipeline workflow (`main.py`)
+For Brave, the app connects to an already-running browser started with a local
+CDP endpoint. It does not launch a fallback browser when connection fails and
+disconnects without closing Brave. A normal Brave process cannot be attached
+retroactively.
 
-```
+## Batch import and report pipeline
+
+```text
 main.py
-  │
-  ├─ SearchService._build_providers()
-  │       → ManualImportProvider (if MANUAL_IMPORT_ENABLED)
-  │       → EmailAlertProvider   (if EMAIL_ALERTS_ENABLED)
-  │       → IndeedProvider       (if INDEED_ENABLED — stub, NOT_AUTHORIZED)
-  │
-  ├─ For each of 25 titles × each provider:
-  │       provider.search_title(title, config) → ProviderResult
-  │
-  ├─ FilterService.apply()
-  ├─ DeduplicationService.deduplicate()
-  └─ ReportGenerator.generate() → HTML report
+  └── SearchService
+      ├── ManualImportProvider (CSV / JSON)
+      ├── EmailAlertProvider (user-exported alert files)
+      └── IndeedProvider (guarded API stub; performs no search)
+           │
+           ▼
+      Normalize → Filter → Deduplicate → HTML report
 ```
 
----
+The API provider named `indeed` remains a stub until an authorized integration
+has been implemented. Adding an API key alone does not enable searches.
 
-## PasteImportProvider parsing strategy
+## Manual browser assistant
 
-When the user pastes text from an Indeed job page:
+`browser_assistant.py` is a helper for manual research. Depending on the
+selected action, the user can copy a job title, paste job details, import a
+local CSV/JSON file, review collected records, or generate a report. It does
+not scrape or read Indeed pages, submit forms, or automate page interactions.
 
-1. **URL list mode** — if every non-empty line is a URL, create one minimal record per URL.
-2. **Block mode** — split by blank lines or `---` separators, parse each block.
-3. **Single block** — if no separators found, treat the whole text as one job.
+## Import and processing
 
-For each block:
-- Extract all HTTPS URLs; use the first Indeed URL found.
-- Extract the `jk=` parameter from Indeed URLs as the job ID.
-- Match `Key: Value` pairs against ~30 label aliases.
-- Freeform salary strings go into the description context — not parsed as numbers (avoids fabrication).
-- Missing fields remain `None`.
+Supported input includes local CSV/JSON files, exported email-alert content,
+and text or URLs that a user manually pastes into the assistant. Each source
+is normalized into the shared job-record model. Missing fields remain empty;
+the application does not invent employer or salary data.
 
----
+Filters are applied after import. A record with a missing field is not
+discarded solely because that field cannot be compared. Deduplication uses
+job IDs where available, canonical URLs, and a title/company/location
+fingerprint.
 
-## Deduplication
+## Reports
 
-Three passes, in priority order:
-
-| Pass | Key | Catches |
-|---|---|---|
-| 1 | Board-native job ID (`jk=`) | Exact same Indeed listing |
-| 2 | Canonical URL | Same URL with different tracking params |
-| 3 | MD5 of title+company+location | Same job pasted twice / imported from two files |
-
-The first occurrence is always kept. Input order determines which is "first".
-
----
-
-## Indeed Provider
-
-The `IndeedProvider` is a purposeful stub:
-
-- Without `INDEED_API_KEY` → `is_available = False` → `UNAVAILABLE` status.
-- With `INDEED_API_KEY` but no implementation → `NOT_AUTHORIZED`.
-- `_authorised_search()` raises `NotImplementedError` as a guard.
-
-This design means enabling Indeed requires both credentials **and** a reviewed implementation — not just a config flag.
-
----
-
-## Report self-containment
-
-The HTML report has no CDN dependency. All CSS and JavaScript are inline. `ALL_JOBS` is a single JSON array embedded in a `<script>` tag. The report works fully offline once generated.
+Reports are timestamped, self-contained HTML files. Their CSS and JavaScript
+are embedded, so a generated report can be viewed offline. Dashboard reports
+are associated with their search session; batch reports are written to the
+configured output directory.

@@ -1,24 +1,58 @@
 # Configuration Guide
 
-All configuration lives in `.env` at the project root. Copy `.env.example` to `.env` and edit.
+Technical settings live in `.env` at the project root. Dashboard search
+preferences are stored in the local SQLite database. Copy `.env.example` to
+`.env` only when changing technical settings.
 
 ## Browser assistant settings
 
 | Variable | Default | Description |
 |---|---|---|
-| `BROWSER_ENGINE` | `chromium` | Browser engine: `chromium`, `firefox`, or `webkit`. Chromium is recommended. |
-| `BROWSER_HEADLESS` | `false` | `false` = visible window (required for manual Indeed use). `true` = no window (import-only mode). |
+| `BROWSER_ENGINE` | `chromium` | Browser engine: `chromium`, `firefox`, `webkit`, or `brave` (existing CDP session). |
+| `BROWSER_HEADLESS` | `false` | Controls app-launched browsers. Brave CDP attachment uses the already-open window. |
 | `INDEED_URL` | `https://in.indeed.com/` | URL opened when the browser launches. Change to a specific search URL if you want to start pre-filtered. |
+| `BRAVE_CDP_ENDPOINT` | `http://127.0.0.1:9222` | Loopback-only endpoint used when Brave is selected. Brave must already be running with CDP enabled and an Indeed tab open. |
 
-**Never store your Indeed password in `.env`** or anywhere in the project.
+When using Brave, close all Brave windows and start it with a local debugging
+endpoint before launching the app:
+
+```powershell
+$brave = "$env:LOCALAPPDATA\BraveSoftware\Brave-Browser\Application\brave.exe"
+if (-not (Test-Path $brave)) {
+  $brave = "$env:ProgramFiles\BraveSoftware\Brave-Browser\Application\brave.exe"
+}
+& $brave --remote-debugging-address=127.0.0.1 --remote-debugging-port=9222
+```
+
+Open Indeed manually in that window, then select **Brave** in the app. A normal
+Brave process cannot be attached retroactively. The app will not launch a
+separate browser if CDP connection fails or there is no Indeed tab. Remote
+debugging grants local software control of that browser; close it when done.
+Some Brave versions may not expose an existing default profile over CDP. Do not
+copy cookies or disable protections; use manual browsing/import if attachment
+is unsupported.
+
+**Never store your Indeed password in `.env`** or anywhere in the project. A
+login session is not permission to automate collection.
 
 ## Provider toggles
 
 | Variable | Default | Description |
 |---|---|---|
 | `INDEED_ENABLED` | `false` | Enable the Indeed provider. **Requires written authorisation + `INDEED_API_KEY`.** |
+| Configure → Indeed browser search access | Off | Dashboard switches for browser collection and written-authorization confirmation. Saved in SQLite, not `.env`. |
 | `MANUAL_IMPORT_ENABLED` | `true` | Import from a local CSV or JSON file. |
 | `EMAIL_ALERTS_ENABLED` | `false` | Import from an exported job-alert email file. |
+
+The dashboard refuses to start an Indeed search unless both Configure-page
+switches are on. Turn them on only after Indeed has given written permission
+specifically covering automated collection. Get that permission through
+Indeed's official contact/business/partner channels; a login is not permission.
+The app cannot verify the permission itself. The environment variables
+`INDEED_PLAYWRIGHT_ENABLED` and `INDEED_WRITTEN_AUTHORIZATION` are for the
+legacy CLI only. `INDEED_ENABLED` is a separate API-provider toggle; that API
+provider is not implemented yet. Never use CAPTCHA bypass, stealth, proxy
+rotation, or access-control evasion.
 
 ## Import paths
 
@@ -89,7 +123,7 @@ BROWSER_HEADLESS=false
 INDEED_URL=https://in.indeed.com/
 
 MANUAL_IMPORT_ENABLED=true
-MANUAL_IMPORT_PATH=data/sample_jobs.csv
+MANUAL_IMPORT_PATH=
 
 OUTPUT_DIR=output
 REPORT_TITLE=Job Search Results
