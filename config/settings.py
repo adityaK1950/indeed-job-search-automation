@@ -1,13 +1,8 @@
-"""
-Application configuration loaded from environment variables / .env file.
+"""Technical and legacy CLI configuration loaded from environment / .env.
 
-All validation happens here so the rest of the codebase can assume that
-any AppConfig object it receives is fully valid.
-
-Scraping-related settings (PROXY, FETCH_DESCRIPTION, INDEED_COUNTRY,
-REQUEST_DELAY_SECONDS, MAX_RETRIES) have been removed.  Indeed scraping
-via python-jobspy is no longer part of this application.  See
-docs/HOW_IT_WORKS.md for the authorized provider architecture.
+Dashboard preferences are stored separately in SQLite. This configuration
+supports local imports and the legacy CLI, including its gated Playwright
+provider; it does not authorize access to any third-party service.
 """
 
 from __future__ import annotations
@@ -45,7 +40,7 @@ class AppConfig:
 
     # --- Provider toggles ---
     indeed_enabled: bool = False          # Requires written authorisation + API key
-    indeed_playwright_enabled: bool = True  # Browser-based Indeed collection
+    indeed_playwright_enabled: bool = False  # Requires written authorization
     manual_import_enabled: bool = True    # Always available; uses local files
     email_alerts_enabled: bool = False    # Requires email integration setup
 
@@ -57,10 +52,12 @@ class AppConfig:
     browser_headless: bool = False        # false = visible window (recommended)
     indeed_url: str = "https://in.indeed.com/"
 
-    # --- Brave-specific (only used when browser_engine == "brave") ---
-    brave_executable_path: str = ""       # auto-detected when blank
-    brave_user_data_dir: str = ""         # auto-detected when blank
+    # --- Legacy Brave detection settings (kept for compatibility) ---
+    brave_executable_path: str = ""
+    brave_user_data_dir: str = ""
     brave_profile_directory: str = "Default"
+    # --- Brave remote-debugging endpoint ---
+    brave_cdp_endpoint: str = "http://127.0.0.1:9222"
 
     # --- Geography / search ---
     job_location: str = ""
@@ -92,9 +89,19 @@ class AppConfig:
     log_dir: Path = field(default_factory=lambda: Path("logs"))
     log_to_file: bool = True
 
+    # Explicit compliance attestation; a browser login alone is not authorization.
+    indeed_written_authorization: bool = False
+
     # -----------------------------------------------------------------------
     # Derived helpers
     # -----------------------------------------------------------------------
+
+    @property
+    def indeed_playwright_authorized(self) -> bool:
+        return (
+            self.indeed_playwright_enabled
+            and self.indeed_written_authorization
+        )
 
     @property
     def hours_old(self) -> Optional[int]:
@@ -106,7 +113,7 @@ class AppConfig:
     def enabled_providers(self) -> list[str]:
         """Return names of all enabled providers."""
         providers = []
-        if self.indeed_playwright_enabled:
+        if self.indeed_playwright_authorized:
             providers.append("indeed_playwright")
         if self.indeed_enabled:
             providers.append("indeed")
@@ -127,6 +134,7 @@ class AppConfig:
             "brave_executable_path": self.brave_executable_path or "(auto-detect)",
             "brave_user_data_dir": self.brave_user_data_dir or "(auto-detect)",
             "brave_profile_directory": self.brave_profile_directory,
+            "brave_cdp_endpoint": self.brave_cdp_endpoint,
             "job_location": self.job_location or "(India-wide)",
             "experience_levels": self.experience_levels or "(all)",
             "job_types": self.job_types or "(all)",
@@ -234,7 +242,12 @@ def load_config(env_file: Optional[str | Path] = None) -> AppConfig:
 
     # --- Provider toggles ---
     indeed_enabled = _bool_env(g("INDEED_ENABLED", "false"), default=False)
-    indeed_playwright_enabled = _bool_env(g("INDEED_PLAYWRIGHT_ENABLED", "true"), default=True)
+    indeed_playwright_enabled = _bool_env(
+        g("INDEED_PLAYWRIGHT_ENABLED", "false"), default=False
+    )
+    indeed_written_authorization = _bool_env(
+        g("INDEED_WRITTEN_AUTHORIZATION", "false"), default=False
+    )
     manual_import_enabled = _bool_env(g("MANUAL_IMPORT_ENABLED", "true"), default=True)
     email_alerts_enabled = _bool_env(g("EMAIL_ALERTS_ENABLED", "false"), default=False)
 
@@ -247,10 +260,15 @@ def load_config(env_file: Optional[str | Path] = None) -> AppConfig:
     browser_headless = _bool_env(g("BROWSER_HEADLESS", "false"), default=False)
     indeed_url = g("INDEED_URL", "https://in.indeed.com/").strip() or "https://in.indeed.com/"
 
-    # --- Brave-specific ---
     brave_executable_path = g("BRAVE_EXECUTABLE_PATH", "").strip()
     brave_user_data_dir = g("BRAVE_USER_DATA_DIR", "").strip()
     brave_profile_directory = g("BRAVE_PROFILE_DIRECTORY", "Default").strip() or "Default"
+
+    # --- Brave-specific ---
+    brave_cdp_endpoint = (
+        g("BRAVE_CDP_ENDPOINT", "http://127.0.0.1:9222").strip()
+        or "http://127.0.0.1:9222"
+    )
 
     # --- Geography ---
     job_location = g("JOB_LOCATION", "").strip()
@@ -303,6 +321,7 @@ def load_config(env_file: Optional[str | Path] = None) -> AppConfig:
     config = AppConfig(
         indeed_enabled=indeed_enabled,
         indeed_playwright_enabled=indeed_playwright_enabled,
+        indeed_written_authorization=indeed_written_authorization,
         manual_import_enabled=manual_import_enabled,
         email_alerts_enabled=email_alerts_enabled,
         manual_import_path=manual_import_path,
@@ -312,6 +331,7 @@ def load_config(env_file: Optional[str | Path] = None) -> AppConfig:
         brave_executable_path=brave_executable_path,
         brave_user_data_dir=brave_user_data_dir,
         brave_profile_directory=brave_profile_directory,
+        brave_cdp_endpoint=brave_cdp_endpoint,
         job_location=job_location,
         experience_levels=experience_levels,
         job_types=job_types,

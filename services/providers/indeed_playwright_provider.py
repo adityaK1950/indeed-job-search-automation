@@ -22,8 +22,9 @@ What this provider does NOT do
 - It does not rotate proxies.
 - It does not click "Apply" or interact with job applications.
 
-If Indeed rate-limits or blocks a request, the provider stops that title
-immediately and reports the block — it does NOT retry with evasion techniques.
+If Indeed displays a verification or access challenge, the dashboard pauses and
+waits for the user to handle it and explicitly resume. The CLI stops instead.
+Neither path retries with evasion techniques.
 
 Login handling
 --------------
@@ -46,7 +47,7 @@ import re
 import time
 import urllib.parse
 from datetime import date, datetime
-from typing import Optional
+from typing import Callable, Optional
 
 from models.job import JobRecord, NormalisedJobRecord, ApplicationStatus
 from .base_provider import BaseJobProvider, ProviderResult, ProviderStatus
@@ -117,15 +118,31 @@ _LOGIN_URL_PATTERNS = [
     "secure.indeed.com",
 ]
 
-# CAPTCHA / block indicators
-_BLOCK_PATTERNS = [
-    "captcha",
-    "robot",
+# Strong signals only; generic words such as "robot" or "rate limit" also
+# commonly appear in ordinary job descriptions.
+_BLOCK_URL_PATH_PATTERNS = (
+    "/captcha",
+    "/challenge",
+    "/verification",
+    "/verify",
+)
+_BLOCK_BODY_PATTERNS = (
+    "captcha challenge",
+    "captcha verification",
+    "complete the captcha",
+    "solve the captcha",
+    "additional verification required",
     "are you a human",
+    "you are a human",
+    "are you a robot",
+    "not a robot",
+    "verify you are human",
     "access denied",
-    "rate limit",
+    "rate limit exceeded",
     "too many requests",
-]
+    "unusual traffic",
+    "automated requests",
+)
 
 
 # ---------------------------------------------------------------------------
@@ -159,13 +176,18 @@ class IndeedPlaywrightProvider(BaseJobProvider):
         page_load_timeout: int = 20_000,
         login_wait_seconds: int = 120,
         max_retries: int = 2,
+        manual_verification_handler: Optional[Callable[[], bool]] = None,
+        verification_resolved_handler: Optional[Callable[[], None]] = None,
     ) -> None:
         self._page = page
         self._request_delay = request_delay
         self._page_load_timeout = page_load_timeout
         self._login_wait_seconds = login_wait_seconds
         self._max_retries = max_retries
+        self._manual_verification_handler = manual_verification_handler
+        self._verification_resolved_handler = verification_resolved_handler
         self._blocked = False   # once blocked, stop all further searches
+        self._blocked_detail: Optional[str] = None
 
     # ------------------------------------------------------------------
     # BaseJobProvider interface
@@ -178,6 +200,10 @@ class IndeedPlaywrightProvider(BaseJobProvider):
     @property
     def is_available(self) -> bool:
         return self._page is not None and not self._blocked
+
+    @property
+    def blocked_detail(self) -> Optional[str]:
+        return self._blocked_detail
 
     def search_title(self, title: str, config) -> ProviderResult:
         """Search Indeed for one job title and return all visible results."""
@@ -217,7 +243,7 @@ class IndeedPlaywrightProvider(BaseJobProvider):
             while attempt <= self._max_retries:
                 result = self._fetch_page(page_url, title, date_found)
                 if result is None:
-                    # Fatal: blocked or login timeout
+                    # Fatal: verification/access challenge or login timeout
                     if records:
                         return ProviderResult(
                             provider_name=self.name,
@@ -228,8 +254,8 @@ class IndeedPlaywrightProvider(BaseJobProvider):
                     return ProviderResult(
                         provider_name=self.name,
                         search_title=title,
-                        status=ProviderStatus.FAILED,
-                        error_detail="Blocked or login timeout.",
+                        status=ProviderStatus.UNAVAILABLE,
+                        error_detail=self._blocked_detail or "Search stopped.",
                     )
                 if isinstance(result, list):
                     page_records = result
@@ -282,6 +308,44 @@ class IndeedPlaywrightProvider(BaseJobProvider):
     # Page fetching
     # ------------------------------------------------------------------
 
+    def _stop_if_challenged(self, url: str, body_text: str) -> bool:
+        if not _is_blocked(url, body_text):
+            return False
+
+        while self._manual_verification_handler:
+            if not self._manual_verification_handler():
+                break
+
+            current_url = self._page.url
+            try:
+                current_body = self._page.inner_text("body", timeout=5_000).lower()
+            except Exception:
+                current_body = ""
+            if not _is_blocked(current_url, current_body):
+                if self._verification_resolved_handler:
+                    self._verification_resolved_handler()
+                logger.info(
+                    "[indeed_playwright] Manual verification cleared; resuming "
+                    "after explicit user confirmation."
+                )
+                return False
+
+        logger.error(
+            "[indeed_playwright] Indeed displayed a verification or access "
+            "challenge. Stopping without retrying, navigating away, or bypassing it."
+        )
+        print(
+            "\n  [Indeed] Additional verification or access restriction detected.\n"
+            "  Automation has stopped. Handle the page manually in Brave.\n"
+        )
+        self._blocked = True
+        self._blocked_detail = (
+            "Indeed displayed an additional verification or access "
+            "challenge. Automation stopped; handle the page manually in "
+            "Brave. This search will not resume automatically."
+        )
+        return True
+
     def _fetch_page(
         self, url: str, title: str, date_found: datetime
     ):
@@ -293,6 +357,14 @@ class IndeedPlaywrightProvider(BaseJobProvider):
           "transient_error"          — retriable failure
           None                       — fatal (blocked / login timeout)
         """
+        existing_url = self._page.url
+        try:
+            existing_body = self._page.inner_text("body", timeout=5_000).lower()
+        except Exception:
+            existing_body = ""
+        if self._stop_if_challenged(existing_url, existing_body):
+            return None
+
         try:
             self._page.goto(url, timeout=self._page_load_timeout, wait_until="domcontentloaded")
         except Exception as exc:
@@ -309,17 +381,23 @@ class IndeedPlaywrightProvider(BaseJobProvider):
                 self._login_wait_seconds,
             )
             print(
-                f"\n  🔐  Indeed requires login.\n"
+                f"\n  [LOGIN] Indeed requires login.\n"
                 f"  Please sign in in the Brave window.\n"
                 f"  Waiting up to {self._login_wait_seconds}s…\n"
             )
             signed_in = self._wait_for_login(url)
             if not signed_in:
-                logger.error(
-                    "[indeed_playwright] Login wait timed out. Stopping provider."
-                )
-                self._blocked = True
+                if not self._blocked:
+                    logger.error(
+                        "[indeed_playwright] Login wait timed out. Stopping provider."
+                    )
+                    self._blocked = True
+                    self._blocked_detail = (
+                        "Indeed login did not complete before the configured wait "
+                        "expired. Automation stopped."
+                    )
                 return None
+            current_url = self._page.url
 
         # ── Check for CAPTCHA / block ────────────────────────────────────
         try:
@@ -327,16 +405,7 @@ class IndeedPlaywrightProvider(BaseJobProvider):
         except Exception:
             body_text = ""
 
-        if _is_blocked(current_url, body_text):
-            logger.error(
-                "[indeed_playwright] Indeed appears to have blocked the request. "
-                "Stopping provider — will not retry with evasion techniques."
-            )
-            print(
-                "\n  ⛔  Indeed has blocked or rate-limited the request.\n"
-                "  Stopping automated search. Use manual import mode instead.\n"
-            )
-            self._blocked = True
+        if self._stop_if_challenged(current_url, body_text):
             return None
 
         # ── Extract job cards ────────────────────────────────────────────
@@ -361,6 +430,12 @@ class IndeedPlaywrightProvider(BaseJobProvider):
         while time.time() < deadline:
             time.sleep(2)
             current = self._page.url
+            try:
+                body_text = self._page.inner_text("body", timeout=5_000).lower()
+            except Exception:
+                body_text = ""
+            if self._stop_if_challenged(current, body_text):
+                return False
             if not _is_login_page(current):
                 logger.info("[indeed_playwright] Login detected — resuming.")
                 # Navigate to the original search after login
@@ -584,15 +659,11 @@ def _extract_url_and_id(card) -> tuple[Optional[str], Optional[str]]:
 
     Rules
     -----
-    - Skip any href that contains ``pagead/``, ``/rc/clk``, or other
-      redirect/ad paths that do not lead directly to a job posting.
-    - Prefer a URL that contains a ``jk=`` job-ID parameter.
-    - Fall back to the ``data-jk`` attribute on the card element itself,
-      which Indeed always populates even when the link is an ad redirect.
+    - Use an Indeed job link containing a ``jk=`` job-ID parameter.
+    - Indeed's ``/rc/clk`` tracking link is accepted when it contains a job ID
+      and normalized to the direct job URL.
+    - Do not synthesize a URL from card metadata when no job link is present.
     """
-    # Paths that are click-tracking / ad redirects, not direct job pages
-    _BAD_PATHS = ("/pagead/", "/rc/clk", "/clk", "/aclk")
-
     for sel in _LINK_SELECTORS:
         try:
             el = card.query_selector(sel)
@@ -601,41 +672,42 @@ def _extract_url_and_id(card) -> tuple[Optional[str], Optional[str]]:
             href = el.get_attribute("href") or ""
             if not href:
                 continue
-            # Make absolute
-            if href.startswith("/"):
-                href = "https://in.indeed.com" + href
-            # Skip ad / redirect paths — these never carry a jk= param
-            if any(bad in href for bad in _BAD_PATHS):
+
+            parsed = urllib.parse.urlparse(
+                urllib.parse.urljoin("https://in.indeed.com", href)
+            )
+            host = (parsed.hostname or "").lower()
+            if host != "indeed.com" and not host.endswith(".indeed.com"):
                 continue
-            # Must contain a jk= parameter to be a valid job page
-            jk = re.search(r"[?&]jk=([A-Za-z0-9]+)", href)
-            if not jk:
+
+            path = parsed.path.lower().rstrip("/")
+            if path.startswith("/pagead/") or path in {"/clk", "/aclk"}:
                 continue
-            job_id = jk.group(1)
-            job_url = _canonical_job_url(href)
+
+            job_ids = urllib.parse.parse_qs(parsed.query).get("jk", [])
+            if not job_ids or not re.fullmatch(r"[A-Za-z0-9]+", job_ids[0]):
+                continue
+            job_id = job_ids[0]
+            job_url = _canonical_job_url(parsed.geturl())
             return job_url, job_id
         except Exception:
             continue
-
-    # Fallback: data-jk attribute on the card root (always present on real cards)
-    try:
-        jk = card.get_attribute("data-jk")
-        if jk:
-            url = f"https://in.indeed.com/viewjob?jk={jk}"
-            return url, jk
-    except Exception:
-        pass
 
     return None, None
 
 
 def _canonical_job_url(url: str) -> str:
     """Strip tracking parameters, keep only the job identity params."""
-    _KEEP_PARAMS = {"jk", "q", "l"}
     try:
         parsed = urllib.parse.urlparse(url)
         qs = urllib.parse.parse_qs(parsed.query)
-        clean = {k: v[0] for k, v in qs.items() if k in _KEEP_PARAMS}
+        job_ids = qs.get("jk", [])
+        if parsed.path.lower().rstrip("/") == "/rc/clk" and job_ids:
+            return "https://in.indeed.com/viewjob?" + urllib.parse.urlencode(
+                {"jk": job_ids[0]}
+            )
+
+        clean = {k: v[0] for k, v in qs.items() if k in {"jk", "q", "l"}}
         return urllib.parse.urlunparse(
             parsed._replace(query=urllib.parse.urlencode(clean))
         )
@@ -687,5 +759,9 @@ def _is_login_page(url: str) -> bool:
 
 
 def _is_blocked(url: str, body_text: str) -> bool:
-    url_lower = url.lower()
-    return any(p in url_lower or p in body_text for p in _BLOCK_PATTERNS)
+    path = urllib.parse.urlsplit(url).path.lower()
+    body = body_text.lower()
+    return (
+        any(pattern in path for pattern in _BLOCK_URL_PATH_PATTERNS)
+        or any(pattern in body for pattern in _BLOCK_BODY_PATTERNS)
+    )

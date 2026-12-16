@@ -271,18 +271,31 @@ class TestDetection:
         assert url is None
         assert job_id is None
 
-    def test_data_jk_fallback_used_when_link_is_ad(self):
-        """When link is a pagead redirect, data-jk on the card root must be used."""
+    def test_data_jk_is_not_used_when_link_is_not_a_job_link(self):
+        """Do not fabricate a job URL from card metadata when no usable link exists."""
         from services.providers.indeed_playwright_provider import _extract_url_and_id
         card = MagicMock()
         link = MagicMock()
         link.get_attribute.return_value = "/pagead/clk?jsa=abc"
         card.query_selector.return_value = link
-        # Card root has data-jk
-        card.get_attribute.return_value = "realJobId123"
+        card.get_attribute.return_value = "placeholderJobId123"
         url, job_id = _extract_url_and_id(card)
-        assert job_id == "realJobId123"
-        assert "jk=realJobId123" in url
+        assert url is None
+        assert job_id is None
+
+    def test_rc_clk_job_link_normalized_to_direct_shareable_url(self):
+        """Indeed's result-card tracking link contains the real ID for its direct link."""
+        from services.providers.indeed_playwright_provider import _extract_url_and_id
+        card = MagicMock()
+        link = MagicMock()
+        link.get_attribute.return_value = (
+            "/rc/clk?jk=abc12345&bb=tracking-token&vjs=3"
+        )
+        card.query_selector.return_value = link
+        card.get_attribute.return_value = None
+        url, job_id = _extract_url_and_id(card)
+        assert job_id == "abc12345"
+        assert url == "https://in.indeed.com/viewjob?jk=abc12345"
 
     def test_valid_viewjob_url_accepted(self):
         """A normal viewjob?jk= URL must be returned as-is (cleaned)."""
@@ -302,6 +315,16 @@ class TestDetection:
 
     def test_normal_not_blocked(self):
         assert _is_blocked("https://in.indeed.com/jobs?q=Python", "python developer acme corp") is False
+
+    def test_job_listing_robot_keyword_is_not_a_challenge(self):
+        body = "Build robotic process automation and respect API rate limits."
+        assert _is_blocked("https://in.indeed.com/jobs?q=Python", body) is False
+
+    def test_explicit_not_a_robot_prompt_is_a_challenge(self):
+        assert _is_blocked(
+            "https://in.indeed.com/jobs?q=Python",
+            "Please confirm you are not a robot.",
+        ) is True
 
 
 # ---------------------------------------------------------------------------
@@ -396,16 +419,126 @@ class TestBlockedState:
         result = provider.search_title("Python Developer", _config())
         assert result.status == ProviderStatus.UNAVAILABLE
 
-    def test_captcha_in_body_sets_blocked(self):
+    def test_additional_verification_required_stops_provider(self):
         page = MagicMock()
-        page.url = "https://in.indeed.com/jobs?q=Dev"
+        page.url = "about:blank"
         page.goto.return_value = None
-        page.inner_text.return_value = "please complete the captcha to continue"
+        page.inner_text.side_effect = ["", "Additional Verification Required"]
         provider = IndeedPlaywrightProvider(page=page, request_delay=0.0)
-        provider.search_title("Python Developer", _config())
-        # Provider may or may not be blocked depending on exact detection;
-        # either way it must not raise
-        assert isinstance(provider._blocked, bool)
+        result = provider.search_title("Python Developer", _config())
+        assert result.status == ProviderStatus.UNAVAILABLE
+        assert provider.is_available is False
+        assert "verification" in provider.blocked_detail.lower()
+        page.goto.assert_called_once()
+
+    def test_existing_challenge_tab_is_not_navigated_away(self):
+        page = MagicMock()
+        page.url = "https://in.indeed.com/verify"
+        page.inner_text.return_value = "Additional Verification Required"
+        provider = IndeedPlaywrightProvider(page=page, request_delay=0.0)
+
+        result = provider.search_title("Python Developer", _config())
+
+        assert result.status == ProviderStatus.UNAVAILABLE
+        assert provider.is_available is False
+        page.goto.assert_not_called()
+
+    def test_explicit_resume_continues_only_after_challenge_clears(self):
+        page = MagicMock()
+        page.url = "https://in.indeed.com/verify"
+        page.inner_text.return_value = "Python Developer jobs"
+        resumed = []
+
+        def resume_after_user_check():
+            page.url = "https://in.indeed.com/jobs?q=Python"
+            return True
+
+        provider = IndeedPlaywrightProvider(
+            page=page,
+            manual_verification_handler=resume_after_user_check,
+            verification_resolved_handler=lambda: resumed.append(True),
+        )
+
+        stopped = provider._stop_if_challenged(
+            "https://in.indeed.com/verify",
+            "additional verification required",
+        )
+
+        assert stopped is False
+        assert provider.is_available is True
+        assert resumed == [True]
+
+    def test_resume_keeps_waiting_if_challenge_remains(self):
+        page = MagicMock()
+        page.url = "https://in.indeed.com/verify"
+        page.inner_text.return_value = "Additional Verification Required"
+        resume_results = iter([True, False])
+        provider = IndeedPlaywrightProvider(
+            page=page,
+            manual_verification_handler=lambda: next(resume_results),
+        )
+
+        stopped = provider._stop_if_challenged(
+            "https://in.indeed.com/verify",
+            "additional verification required",
+        )
+
+        assert stopped is True
+        assert provider.is_available is False
+
+    def test_challenge_notice_is_windows_console_encodable(self, capsys):
+        provider = IndeedPlaywrightProvider(page=MagicMock())
+
+        assert provider._stop_if_challenged(
+            "https://in.indeed.com/jobs",
+            "additional verification required",
+        )
+
+        capsys.readouterr().out.encode("cp1252")
+
+    def test_verification_during_login_wait_does_not_navigate_away(self, monkeypatch):
+        class ChallengePage:
+            def __init__(self):
+                self._urls = iter(
+                    [
+                        "about:blank",
+                        "https://account.indeed.com/login",
+                        "https://in.indeed.com/verify",
+                    ]
+                )
+                self.goto_calls = []
+                self.current_url = "about:blank"
+
+            @property
+            def url(self):
+                self.current_url = next(self._urls)
+                return self.current_url
+
+            def goto(self, url, **kwargs):
+                self.goto_calls.append(url)
+
+            def inner_text(self, selector, timeout):
+                return (
+                    "Additional Verification Required"
+                    if "verify" in self.current_url
+                    else "Sign in"
+                )
+
+        page = ChallengePage()
+        monkeypatch.setattr(
+            "services.providers.indeed_playwright_provider.time.sleep",
+            lambda _seconds: None,
+        )
+        provider = IndeedPlaywrightProvider(page=page, request_delay=0.0)
+
+        result = provider.search_title(
+            "Python Developer",
+            _config(login_wait_seconds=5),
+        )
+
+        assert result.status == ProviderStatus.UNAVAILABLE
+        assert provider.is_available is False
+        assert len(page.goto_calls) == 1
 
 
 # ---------------------------------------------------------------------------

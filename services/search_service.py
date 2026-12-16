@@ -71,6 +71,7 @@ class ProviderSummary:
     titles_failed: int = 0
     titles_not_authorized: int = 0
     titles_unavailable: int = 0
+    titles_blocked: int = 0
     total_records: int = 0
     errors: list[str] = field(default_factory=list)
 
@@ -82,7 +83,15 @@ class ProviderSummary:
         if self.titles_not_authorized > 0 and self.titles_succeeded == 0:
             return "Not authorised — no results"
         if self.titles_succeeded > 0:
+            if self.titles_failed or self.titles_unavailable:
+                return (
+                    f"Partial — {self.total_records} record(s); "
+                    f"{self.titles_failed + self.titles_unavailable} "
+                    "title(s) stopped or failed"
+                )
             return f"OK — {self.total_records} record(s)"
+        if self.titles_unavailable or self.titles_blocked:
+            return "Unavailable — no results"
         if self.titles_failed > 0:
             return f"Errors on {self.titles_failed} title(s)"
         return "No results"

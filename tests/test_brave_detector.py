@@ -305,15 +305,15 @@ class TestListDetectionCandidates:
 class TestBrowserSessionBraveConfig:
     def test_brave_engine_stored(self):
         from browser_assistant import BrowserSession
+
         session = BrowserSession(
-            "https://in.indeed.com/", headless=True, engine="brave",
-            executable_path="/fake/brave.exe", user_data_dir="/fake/ud",
-            profile_directory="Default",
+            "https://in.indeed.com/",
+            headless=True,
+            engine="brave",
+            cdp_endpoint="http://127.0.0.1:9333",
         )
         assert session._engine == "brave"
-        assert session._executable_path == "/fake/brave.exe"
-        assert session._user_data_dir == "/fake/ud"
-        assert session._profile_directory == "Default"
+        assert session._cdp_endpoint == "http://127.0.0.1:9333"
 
     def test_chromium_engine_stored(self):
         from browser_assistant import BrowserSession
@@ -330,33 +330,58 @@ class TestBrowserSessionBraveConfig:
         session = BrowserSession("https://in.indeed.com/", headless=True, engine="brave")
         session.close()  # must not raise
 
-    def test_launch_returns_false_when_brave_not_found(self, tmp_path):
-        """When Brave binary doesn't exist, launch() returns False gracefully."""
+    def test_brave_launch_attaches_to_existing_session(self, monkeypatch):
         from browser_assistant import BrowserSession
-        session = BrowserSession(
-            "https://in.indeed.com/", headless=True, engine="brave",
-            executable_path=str(tmp_path / "nonexistent_brave.exe"),
-        )
-        result = session.launch()
-        assert result is False
+        from types import SimpleNamespace
+        import services.brave_cdp as brave_cdp
 
-    def test_launch_returns_false_when_profile_locked(self, tmp_path):
-        """When profile lock file exists, launch() must return False."""
+        calls = []
+        attached_session = SimpleNamespace(
+            playwright=object(),
+            browser=object(),
+            context=object(),
+            page=SimpleNamespace(url="https://in.indeed.com/"),
+        )
+        monkeypatch.setattr(
+            brave_cdp,
+            "connect_to_running_brave",
+            lambda endpoint, playwright_factory: (
+                calls.append((endpoint, playwright_factory)) or attached_session
+            ),
+        )
+        browser_session = BrowserSession(
+            "https://in.indeed.com/",
+            headless=True,
+            engine="brave",
+            cdp_endpoint="http://127.0.0.1:9333",
+        )
+        assert browser_session.launch() is True
+        assert calls[0][0] == "http://127.0.0.1:9333"
+        assert browser_session._page is attached_session.page
+        assert browser_session._attached is True
+
+    def test_brave_connection_failure_does_not_launch_fallback(self, monkeypatch):
         from browser_assistant import BrowserSession
-        exe = tmp_path / "brave.exe"
-        exe.write_bytes(b"fake")
-        ud = tmp_path / "User Data"
-        (ud / "Default").mkdir(parents=True)
-        (ud / "SingletonLock").write_text("locked")
+        import services.brave_cdp as brave_cdp
 
-        session = BrowserSession(
-            "https://in.indeed.com/", headless=True, engine="brave",
-            executable_path=str(exe),
-            user_data_dir=str(ud),
-            profile_directory="Default",
+        monkeypatch.setattr(
+            brave_cdp,
+            "connect_to_running_brave",
+            lambda *args, **kwargs: (_ for _ in ()).throw(
+                RuntimeError("no debugger endpoint")
+            ),
         )
-        result = session.launch()
-        assert result is False
+        browser_session = BrowserSession(
+            "https://in.indeed.com/",
+            headless=True,
+            engine="brave",
+        )
+        monkeypatch.setattr(
+            browser_session,
+            "_launch_chromium",
+            lambda *_: pytest.fail("must not launch a fallback browser"),
+        )
+        assert browser_session.launch() is False
 
 
 # ─────────────────────────────────────────────────────────────────────────────

@@ -2,20 +2,20 @@
 Indeed Job Search Browser Assistant
 =====================================
 
-This script opens Brave (or Chromium) on Indeed India and provides a
-terminal-based search assistant that lets you work through all 25 job
+This script connects to a remote-debuggable Brave session (or opens Chromium)
+and provides a terminal-based search assistant that lets you work through all 25 job
 titles without typing them manually.
 
 What this script does
 ----------------------
-1. Detects your installed Brave browser automatically (registry, filesystem, PATH).
-2. Opens Brave using your existing profile so your Indeed login is preserved.
+1. Connects to an already-running Brave instance on a loopback CDP endpoint.
+2. Reuses an existing Indeed tab without closing the browser on exit.
 3. Shows a numbered menu of all 25 configured job titles.
 4. Lets you copy any title to the clipboard with a single key press.
 5. Keeps the browser open while you search, browse, and collect jobs manually.
 6. Collects pasted job text or plain job URLs from you.
 7. Processes collected jobs through the standard pipeline:
-     normalise → filter → deduplicate → HTML report.
+     normalise -> filter -> deduplicate -> HTML report.
 
 What this script does NOT do
 ------------------------------
@@ -29,7 +29,7 @@ You remain in full control of the browser at all times.
 
 Usage
 ------
-    python browser_assistant.py                     (opens Brave)
+    python browser_assistant.py                     (connects to Brave)
     python browser_assistant.py --headless          (skip browser, import-only)
     python browser_assistant.py --import jobs.csv   (import file, generate report)
     python browser_assistant.py --config my.env
@@ -37,15 +37,10 @@ Usage
 Configuration (.env)
 ---------------------
     BROWSER_ENGINE=brave               # or chromium / firefox / webkit
-    BRAVE_EXECUTABLE_PATH=             # leave blank to auto-detect
-    BRAVE_USER_DATA_DIR=               # leave blank to auto-detect
-    BRAVE_PROFILE_DIRECTORY=Default    # or Profile 2, etc.
+    BRAVE_CDP_ENDPOINT=http://127.0.0.1:9222
 
-Profile locking
----------------
-Playwright and Brave cannot share the same profile simultaneously.
-Close all Brave windows before running this script when using
-BROWSER_ENGINE=brave.
+Brave must already be running with remote debugging enabled and an Indeed tab
+open. The assistant does not launch a fallback browser if connection fails.
 """
 
 from __future__ import annotations
@@ -145,18 +140,10 @@ _TITLE_GROUPS = {
 # ─────────────────────────────────────────────────────────────────────────────
 
 class BrowserSession:
-    """
-    Opens a browser window (Brave or Chromium) on Indeed India and keeps it alive.
+    """Connect to a debuggable Brave session or launch a separate Chromium browser.
 
-    When ``engine == "brave"``, Playwright connects to the installed Brave binary
-    using a persistent browser context so the existing Indeed login session is
-    preserved.  No automated interaction with Indeed's pages is performed.
-
-    Profile locking
-    ---------------
-    Brave locks its profile directory while it is running.  Playwright cannot
-    share a profile with an already-running Brave instance.  If a lock is
-    detected, the session is not launched and a clear message is shown.
+    Brave must already be running with the configured loopback CDP endpoint and
+    an open Indeed tab. The assistant never launches a fallback Brave instance.
     """
 
     def __init__(
@@ -164,20 +151,17 @@ class BrowserSession:
         indeed_url: str,
         headless: bool,
         engine: str = "chromium",
-        executable_path: str = "",
-        user_data_dir: str = "",
-        profile_directory: str = "Default",
+        cdp_endpoint: str = "http://127.0.0.1:9222",
     ):
         self._indeed_url = indeed_url
         self._headless = headless
         self._engine = engine.lower().strip()
-        self._executable_path = executable_path.strip()
-        self._user_data_dir = user_data_dir.strip()
-        self._profile_directory = profile_directory.strip() or "Default"
+        self._cdp_endpoint = cdp_endpoint.strip() or "http://127.0.0.1:9222"
         self._playwright = None
         self._browser = None
         self._context = None
         self._page = None
+        self._attached = False
 
     # ------------------------------------------------------------------
     # Public interface
@@ -235,67 +219,24 @@ class BrowserSession:
     # ------------------------------------------------------------------
 
     def _launch_brave(self, sync_playwright_fn) -> bool:
-        from services.brave_detector import detect_brave, BraveNotFoundError
-
-        # Detect Brave
         try:
-            install = detect_brave(
-                profile_directory=self._profile_directory,
-                exe_override=self._executable_path or None,
-                user_data_override=self._user_data_dir or None,
+            from services.brave_cdp import connect_to_running_brave
+
+            session = connect_to_running_brave(
+                self._cdp_endpoint,
+                playwright_factory=sync_playwright_fn,
             )
-        except BraveNotFoundError as exc:
-            logger.error("Brave not found.\n%s", exc)
-            print()
-            print("  ✗  Brave browser could not be found automatically.")
-            print("     Set BRAVE_EXECUTABLE_PATH in .env to the full path of brave.exe.")
-            print()
-            print(exc.detection_report())
-            return False
-
-        # Check for profile lock — cannot share with a running Brave instance
-        if install.warn_if_locked():
-            print()
-            print("  ✗  Brave is already running with this profile.")
-            print("     Close all Brave windows, then run this script again.")
-            print(f"     Profile: {install.user_data_dir / install.profile_directory}")
-            print()
-            print("  ℹ  If Brave is not visibly open, check Task Manager for")
-            print("     background Brave processes and end them.")
-            return False
-
-        # Build user-data path for Playwright (profile is a sub-dir of user_data_dir)
-        # Playwright's launch_persistent_context takes the profile dir directly
-        profile_path = install.user_data_dir / install.profile_directory
-        logger.info(
-            "Launching Brave:\n  exe     : %s\n  profile : %s",
-            install.executable,
-            profile_path,
-        )
-
-        try:
-            self._playwright = sync_playwright_fn().start()
-            # Use chromium launcher (Brave is Chromium-based) with the Brave binary
-            self._context = self._playwright.chromium.launch_persistent_context(
-                user_data_dir=str(profile_path),
-                executable_path=str(install.executable),
-                headless=self._headless,
-                args=[
-                    "--no-first-run",
-                    "--no-default-browser-check",
-                    "--disable-blink-features=AutomationControlled",
-                ],
-                viewport={"width": 1280, "height": 800},
-                ignore_default_args=["--enable-automation"],
-            )
-            # Reuse existing page or open a new one
-            pages = self._context.pages
-            self._page = pages[0] if pages else self._context.new_page()
-            self._page.goto(self._indeed_url, timeout=30_000)
-            logger.info("Brave opened at %s (profile: %s)", self._indeed_url, install.profile_directory)
+            self._playwright = session.playwright
+            self._browser = session.browser
+            self._context = session.context
+            self._page = session.page
+            self._attached = True
+            logger.info("Connected to existing Brave Indeed tab at %s", self._page.url)
+            print("  Connected to your existing Brave Indeed tab.")
             return True
         except Exception as exc:
-            logger.error("Failed to launch Brave: %s", exc)
+            logger.error("Could not connect to the existing Brave session: %s", exc)
+            print(f"  Could not connect to the existing Brave session: {exc}")
             self._cleanup()
             return False
 
@@ -323,6 +264,19 @@ class BrowserSession:
     # ------------------------------------------------------------------
 
     def _cleanup(self) -> None:
+        if self._attached:
+            if self._playwright:
+                try:
+                    self._playwright.stop()
+                except Exception:
+                    pass
+                self._playwright = None
+            self._browser = None
+            self._context = None
+            self._page = None
+            self._attached = False
+            return
+
         for attr in ("_context", "_browser"):
             obj = getattr(self, attr, None)
             if obj:
@@ -570,9 +524,12 @@ def run_assistant(args: argparse.Namespace) -> int:
     print()
     _header("Indeed Job Search — Browser Assistant")
     print()
-    print("  This tool opens Indeed India in a browser window.")
-    print("  You search and browse manually — Python never touches")
-    print("  Indeed's pages automatically.")
+    if browser_engine == "brave":
+        print("  This tool connects to your existing Brave Indeed tab.")
+    else:
+        print("  This tool opens Indeed India in a browser window.")
+    print("  You search and browse manually — this assistant does not read")
+    print("  Indeed's pages or collect listings automatically.")
     print()
     print("  After finding a job you want to save:")
     print("    1. Copy the job page text or just the URL.")
@@ -584,27 +541,25 @@ def run_assistant(args: argparse.Namespace) -> int:
         indeed_url=indeed_url,
         headless=headless,
         engine=browser_engine,
-        executable_path=config.brave_executable_path,
-        user_data_dir=config.brave_user_data_dir,
-        profile_directory=config.brave_profile_directory,
+        cdp_endpoint=config.brave_cdp_endpoint,
     )
     browser_available = False
 
     if not headless:
         engine_label = "Brave" if browser_engine == "brave" else browser_engine.title()
-        print(f"  Launching {engine_label}…")
+        action_label = "Connecting to" if browser_engine == "brave" else "Launching"
+        print(f"  {action_label} {engine_label}…")
         browser_available = browser.launch()
         if browser_available:
-            print(f"  ✓  {engine_label} open at {indeed_url}")
             if browser_engine == "brave":
-                print("  ℹ  Using your existing Brave profile — Indeed login should be preserved.")
+                print("  ✓  Connected to your existing Brave Indeed tab.")
             else:
+                print(f"  ✓  {engine_label} open at {indeed_url}")
                 print("  ℹ  Log in manually if Indeed asks you to.")
         else:
-            print(f"  ✗  Could not launch {engine_label}.")
+            print(f"  ✗  Could not connect to or launch {engine_label}.")
             if browser_engine == "brave":
-                print("     Check the error above, then set BRAVE_EXECUTABLE_PATH in .env")
-                print("     if auto-detection did not find your Brave installation.")
+                print("     Start Brave with the configured local CDP port and open an Indeed tab.")
             else:
                 print("     Install Chromium: python -m playwright install chromium")
             print("     Continuing in manual-import-only mode.\n")
@@ -740,6 +695,9 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 if __name__ == "__main__":
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
     _parser = _build_parser()
     _args = _parser.parse_args()
     sys.exit(run_assistant(_args))

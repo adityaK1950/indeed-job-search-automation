@@ -1,37 +1,13 @@
-"""
-Indeed Job Search Automation — fully automated entry point.
+"""Batch import and authorized browser-search entry point.
 
-Workflow
---------
-1.  Load and validate configuration from .env.
-2.  Detect Brave browser executable and profile automatically.
-3.  Open Brave on Indeed India using Playwright.
-4.  If Indeed shows a login page, wait for manual sign-in then continue.
-5.  Automatically search all 25 configured job titles.
-6.  Collect publicly visible job cards from each search result page.
-7.  Apply configured filters (experience level, job type, work mode, date).
-8.  Remove duplicates across all titles.
-9.  Generate a timestamped HTML report.
-10. Exit.
+Use ``--import`` to process a local CSV or JSON file. Otherwise, the legacy
+browser-search path starts only when both Indeed browser collection and the
+written-authorization confirmation are enabled in configuration. A manual
+Indeed login is not authorization. When the gate is off, enabled local import
+providers can still run.
 
-Your only required interaction is signing in when Indeed asks for it.
-After that, everything runs automatically.
-
-Run:
-    python main.py
-    python main.py --dry-run          # validate config, skip browser
-    python main.py --config my.env    # use a different .env file
-    python main.py --titles "Python Developer" "Data Scientist"
-    python main.py --no-browser       # import-only mode (no browser)
-    python main.py --import jobs.csv  # import a file directly
-
-What this script does NOT do
------------------------------
-- It does not bypass CAPTCHA, rate limits, or access controls.
-- It does not use proxy rotation or stealth techniques.
-- It does not store your password or export browser cookies.
-- It does not make requests to any Indeed endpoint that requires
-  written partnership authorisation.
+This command does not bypass verification or access controls, rotate proxies,
+use stealth plugins, or store browser credentials and cookies.
 """
 
 from __future__ import annotations
@@ -109,53 +85,120 @@ def _build_parser() -> argparse.ArgumentParser:
 # ---------------------------------------------------------------------------
 
 
-def _launch_brave_session(config: AppConfig):
-    """
-    Launch Brave using Playwright with the user's existing profile.
-    Returns (playwright_instance, context, page) on success, or raises.
-    """
+_APP_DATA_DIR = Path(__file__).resolve().parent / "data"
+
+
+def _close_browser_session(playwright_instance, context, *, attached: bool = False) -> None:
+    if attached:
+        if playwright_instance is not None:
+            try:
+                playwright_instance.stop()
+            except Exception as exc:
+                logger.warning("Could not disconnect from Brave cleanly: %s", exc)
+        return
+
+    browser = None
+    if context is not None:
+        try:
+            browser = context.browser
+        except Exception as exc:
+            logger.warning("Could not inspect browser context during shutdown: %s", exc)
+        try:
+            context.close()
+        except Exception as exc:
+            logger.warning("Could not close browser context cleanly: %s", exc)
+    if browser is not None:
+        try:
+            browser.close()
+        except Exception as exc:
+            logger.warning("Could not close browser process cleanly: %s", exc)
+    if playwright_instance is not None:
+        try:
+            playwright_instance.stop()
+        except Exception as exc:
+            logger.warning("Could not stop Playwright cleanly: %s", exc)
+
+
+def _launch_browser_session(config: AppConfig):
+    """Attach to Brave or launch another selected browser with an app profile."""
     from playwright.sync_api import sync_playwright
-    from services.brave_detector import detect_brave, BraveNotFoundError
-
-    try:
-        install = detect_brave(
-            profile_directory=config.brave_profile_directory,
-            exe_override=config.brave_executable_path or None,
-            user_data_override=config.brave_user_data_dir or None,
-        )
-    except BraveNotFoundError as exc:
-        raise RuntimeError(
-            f"Brave not found. Set BRAVE_EXECUTABLE_PATH in .env.\n{exc}"
-        )
-
-    if install.warn_if_locked():
-        raise RuntimeError(
-            "Brave profile is locked — another Brave instance is running.\n"
-            "Close all Brave windows and try again."
-        )
-
-    logger.info("Launching Brave: %s", install.executable)
-    logger.info("Profile: %s / %s", install.user_data_dir, install.profile_directory)
-
-    profile_path = install.user_data_dir / install.profile_directory
-    pw = sync_playwright().start()
-
-    context = pw.chromium.launch_persistent_context(
-        user_data_dir=str(profile_path),
-        executable_path=str(install.executable),
-        headless=config.browser_headless,
-        args=[
-            "--no-first-run",
-            "--no-default-browser-check",
-            "--disable-blink-features=AutomationControlled",
-        ],
-        ignore_default_args=["--enable-automation"],
-        viewport={"width": 1280, "height": 800},
+    from services.browser_detector import (
+        detect_browsers,
+        get_browser_by_id,
     )
 
-    pages = context.pages
-    page = pages[0] if pages else context.new_page()
-    return pw, context, page
+    if config.browser_engine == "brave":
+        from services.brave_cdp import connect_to_running_brave
+
+        try:
+            attached = connect_to_running_brave(config.brave_cdp_endpoint)
+        except (RuntimeError, ValueError) as exc:
+            raise RuntimeError(str(exc)) from exc
+        logger.info(
+            "Attached to the existing Brave Indeed tab at %s",
+            attached.page.url,
+        )
+        return (
+            attached.playwright,
+            attached.context,
+            attached.page,
+            True,
+        )
+
+    if config.browser_engine in {"chromium", "default", "system"}:
+        browser = next((item for item in detect_browsers() if item.is_default), None)
+        if browser is None:
+            raise RuntimeError(
+                "The Windows default browser could not be detected. Select an "
+                "installed browser in the dashboard."
+            )
+    else:
+        browser = get_browser_by_id(config.browser_engine)
+
+    if browser is None:
+        raise RuntimeError(
+            f"Selected browser '{config.browser_engine}' is not installed or supported."
+        )
+    if not browser.executable.is_file():
+        raise RuntimeError(
+            f"Selected browser executable is missing: {browser.executable}"
+        )
+    if browser.playwright_engine not in {"chromium", "firefox"}:
+        raise RuntimeError(
+            f"Playwright engine '{browser.playwright_engine}' is not supported."
+        )
+
+    logger.info("Launching selected browser %s: %s", browser.name, browser.executable)
+    playwright_instance = sync_playwright().start()
+    context = None
+    try:
+        engine = getattr(playwright_instance, browser.playwright_engine)
+        launch_args = {
+            "executable_path": str(browser.executable.resolve()),
+            "headless": config.browser_headless,
+        }
+
+        if browser.supports_persistent_context:
+            profile_path = _APP_DATA_DIR / "browser_profiles" / browser.browser_id
+            profile_path.mkdir(parents=True, exist_ok=True)
+            context = engine.launch_persistent_context(
+                user_data_dir=str(profile_path),
+                viewport={"width": 1280, "height": 800},
+                **launch_args,
+            )
+        else:
+            browser_process = engine.launch(**launch_args)
+            context = browser_process.new_context(viewport={"width": 1280, "height": 800})
+
+        pages = context.pages
+        page = pages[0] if pages else context.new_page()
+        return playwright_instance, context, page, False
+    except Exception as exc:
+        _close_browser_session(playwright_instance, context)
+        raise RuntimeError(
+            f"Unable to launch {browser.name} with Playwright. The selected browser "
+            f"may be incompatible or its application profile may be in use: {exc}"
+        ) from exc
 
 
 # ---------------------------------------------------------------------------
@@ -219,7 +262,7 @@ def run(args: argparse.Namespace) -> int:
     # 5. Determine whether to use browser
     use_browser = (
         not args.no_browser
-        and config.indeed_playwright_enabled
+        and config.indeed_playwright_authorized
     )
 
     # ── Variables for collecting records across all providers ──────────
@@ -227,6 +270,7 @@ def run(args: argparse.Namespace) -> int:
     provider_summaries: list[ProviderSummary] = []
     playwright_instance = None
     context = None
+    attached_browser = False
 
     # ── Browser path ───────────────────────────────────────────────────
     if use_browser:
@@ -239,20 +283,23 @@ def run(args: argparse.Namespace) -> int:
         print(f"  Location: {config.job_location or 'India-wide'}")
         print("─" * _W)
         print()
-        print("  Launching Brave browser…")
+        print(f"  Connecting to {config.browser_engine} browser…")
 
         try:
-            playwright_instance, context, page = _launch_brave_session(config)
+            playwright_instance, context, page, attached_browser = _launch_browser_session(config)
         except RuntimeError as exc:
             logger.critical("%s", exc)
             print(f"\n  ✗  {exc}\n")
             return 2
 
-        print(f"  ✓  Brave launched. Navigating to Indeed India…")
-        try:
-            page.goto(config.indeed_url, timeout=config.page_load_timeout, wait_until="domcontentloaded")
-        except Exception as exc:
-            logger.warning("Initial navigation error: %s", exc)
+        if attached_browser:
+            print("  ✓  Connected to your existing Brave Indeed tab.")
+        else:
+            print("  ✓  Browser launched. Navigating to Indeed India…")
+            try:
+                page.goto(config.indeed_url, timeout=config.page_load_timeout, wait_until="domcontentloaded")
+            except Exception as exc:
+                logger.warning("Initial navigation error: %s", exc)
 
         # Build the playwright provider
         pw_provider = IndeedPlaywrightProvider(
@@ -299,6 +346,8 @@ def run(args: argparse.Namespace) -> int:
                 summary.titles_empty += 1
             elif result.status == ProviderStatus.UNAVAILABLE:
                 summary.titles_unavailable += 1
+                if pw_provider.blocked_detail:
+                    summary.titles_blocked += 1
                 # Provider stopped (blocked) — log and break
                 logger.warning("Provider stopped at title '%s'. Continuing with collected data.", title)
                 summary.errors.append(f"Stopped at '{title}'")
@@ -306,6 +355,15 @@ def run(args: argparse.Namespace) -> int:
             elif result.status == ProviderStatus.FAILED:
                 summary.titles_failed += 1
                 summary.errors.append(f"'{title}': {result.error_detail}")
+
+            if not pw_provider.is_available:
+                summary.titles_unavailable += 1
+                if pw_provider.blocked_detail:
+                    summary.titles_blocked += 1
+                detail = pw_provider.blocked_detail or "Provider stopped."
+                summary.errors.append(detail)
+                logger.warning("%s", detail)
+                break
 
             # ── Delay before next title ──────────────────────────────
             if idx < len(titles) - 1 and pw_provider.is_available:
@@ -332,12 +390,12 @@ def run(args: argparse.Namespace) -> int:
         provider_summaries.append(summary)
 
         # Close browser
-        try:
-            context.close()
-            playwright_instance.stop()
-        except Exception:
-            pass
-        logger.info("Browser closed.")
+        _close_browser_session(
+            playwright_instance,
+            context,
+            attached=attached_browser,
+        )
+        logger.info("Browser session released.")
 
     # ── Import-only fallback when browser disabled ─────────────────────
     if config.manual_import_enabled and config.manual_import_path:
@@ -348,7 +406,10 @@ def run(args: argparse.Namespace) -> int:
     if not all_records:
         print("\n  No records collected.")
         if not use_browser:
-            print("  Set INDEED_PLAYWRIGHT_ENABLED=true in .env to enable automated search.")
+            print(
+                "  Automated Indeed search requires written authorization and "
+                "both provider confirmation settings."
+            )
             print("  Or use: python main.py --import your_jobs.csv")
         _generate_empty_report(config, run_dt, provider_summaries, args.output)
         return 1
@@ -524,6 +585,9 @@ def _print_summary(
 
 
 if __name__ == "__main__":
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
     _parser = _build_parser()
     _args = _parser.parse_args()
     sys.exit(run(_args))
